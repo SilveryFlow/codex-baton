@@ -1,0 +1,13 @@
+# Never ship host state or SSH material.
+node_modules/
+.baton/
+.codex/
+.env*
+*.log
+*.tgz
+*.zip
+*.pem
+*.key
+state.json*
+*.lock
+.DS_Store

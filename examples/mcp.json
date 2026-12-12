@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "codex-baton": {
+      "command": "ssh",
+      "args": ["-T", "-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", "-o", "StrictHostKeyChecking=yes", "codex-baton-mcp", "codex-baton mcp"]
+    }
+  }
+}
