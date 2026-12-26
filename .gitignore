@@ -1,6 +1,7 @@
 # Never ship host state or SSH material.
 node_modules/
-.baton/
+*.sqlite*
+bin/host.json
 .codex/
 .env*
 *.log
@@ -8,6 +9,5 @@ node_modules/
 *.zip
 *.pem
 *.key
-state.json*
 *.lock
 .DS_Store

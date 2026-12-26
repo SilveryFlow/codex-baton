@@ -1,17 +1,10 @@
 {
-  "name": "codex-baton",
-  "version": "0.2.0",
-  "description": "Choose or start human-supervised local Codex chats over SSH or MCP.",
-  "license": "MIT",
-  "type": "module",
-  "engines": { "node": ">=22.15" },
-  "bin": { "codex-baton": "bin/codex-baton.mjs" },
-  "files": ["bin", "src", "docs", "examples", "test", "integration", "CONTRIBUTING.md", "Connect.ps1", "SECURITY.md", "README.md", "LICENSE"],
-  "scripts": {
-    "test": "node --test test/*.test.mjs",
-    "test:codex": "node --test integration/real-codex.mjs"
-  }
+  "name":"codex-baton",
+  "version":"2.0.0-alpha.1",
+  "private":true,
+  "type":"module",
+  "license":"MIT",
+  "engines":{"node":">=22.15"},
+  "scripts":{"test":"node --test test/*.test.mjs"},
+  "files":["src/*.mjs","bin/*.mjs","README.md","LICENSE"]
 }
-
-
-
