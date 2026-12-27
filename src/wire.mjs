@@ -27,7 +27,7 @@ export function validate(m) {
   if (keys.includes('id')) requireThat(id(m.id));
   if (m.type === 'send' || m.type === 'reply') {
     requireThat(uuid(m.thread) && body(m.text));
-    requireThat(['queue','steer'].includes(m.mode), 'explicit_mode_required');
+    requireThat(m.mode==='queue', 'queue_only');
     if (m.type === 'reply') requireThat(uuid(m.question));
   }
   return m;

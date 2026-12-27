@@ -18,5 +18,5 @@ check(peer && local && peer===cfg.peer && local===cfg.local && isAbsolute(cfg.ex
   isAbsolute(cfg.home) && isAbsolute(cfg.state),'denied');
 env.CODEX_HOME=cfg.home;
 const store=new Store(cfg.state);
-try { await serve(store,live=>connect(cfg.exe,live),process.stdin,process.stdout,{cwd:cfg.project}); }
+try { await serve(store,()=>connect(cfg.exe),process.stdin,process.stdout,cfg.project); }
 finally { store.close(); }

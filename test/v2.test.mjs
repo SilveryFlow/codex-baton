@@ -15,7 +15,7 @@ import { session,Wakes } from '../src/muse.mjs';
 import { observe,follow } from '../src/follow.mjs';
 
 const a=randomUUID(), b=randomUUID(), turn=randomUUID();
-const msg={v:2,type:'send',id:'m1',thread:a,text:'白野原文',mode:'steer'};
+const msg={v:2,type:'send',id:'m1',thread:a,text:'白野原文',mode:'queue'};
 const hello={v:2,type:'subscribe'};
 const original='[Muse] '+msg.text;
 function dir(t,close) {
@@ -30,22 +30,20 @@ function setup(t) {
 }
 const rpc=call=>async()=>({call,close(){}});
 function stub(method,p) {
-  if (method==='thread/loaded/list') return {data:[a,b]};
   if (method==='thread/turns/list') return {data:[{status:'inProgress',id:turn}]};
   if (method==='thread/queue/add') return {queuedSubmission:{id:'q',...p}};
-  if (method==='turn/steer') return {turnId:turn};
   throw Error(method);
 }
-function pipe(db,open=rpc(stub)) {
+function pipe(db,open=rpc(stub),options) {
   const input=new PassThrough(),output=new PassThrough();
-  const job=serve(db,open,input,output);
+  const job=serve(db,open,input,output,options);
   const iter=frames(output);
   return {send:m=>write(input,m),read:async()=>(await iter.next()).value,
     async end(){input.end(); await job; output.end();}};
 }
 test('strict frames: no negotiation, implicit queue, old channel, extra fields or management',async()=>{
   for (const bad of [{...msg,v:1},{type:'ask'}, {...msg,type:'ask'}, {...msg,mode:undefined},
-    {...msg,channel:'default'},{...msg,mode:'auto'},{...msg,type:'approve'}, {...msg,type:'constructor'},
+    {...msg,channel:'default'},{...msg,mode:'auto'},{...msg,mode:'steer'},{...msg,type:'approve'}, {...msg,type:'constructor'},
     {v:2,type:'create',id:'x',cwd:'x'}, {...msg,text:'   '}]) assert.throws(()=>validate(bad));
   for (const bad of [Buffer.from('{}'),Buffer.from([255,10]),Buffer.alloc(131073)]) {
     const stream=new PassThrough(); stream.end(bad);
@@ -69,46 +67,50 @@ test('exclusive relay; first packet must subscribe',async t=>{
   await three.send(msg); assert.equal((await three.read()).code,'subscribe_required');
   await Promise.all([one.end(),two.end(),three.end()]);
 });
-test('steer pins native turn, preserves text, de-duplicates concurrent requests',async t=>{
-  const db=setup(t), calls=[];
-  const open=rpc((k,p)=>{if(k==='turn/steer') calls.push(p); return stub(k,p);});
-  await Promise.all([deliver(db,open,msg),deliver(db,open,msg)]);
-  assert.equal(calls.length,1);
-  assert.equal(calls[0].expectedTurnId,turn);
-  assert.equal(calls[0].input[0].text,original);
-  assert.deepEqual(db.receipt(msg),{state:'steered',target:turn});
-  await assert.rejects(deliver(db,open,{...msg,text:'other'}),/id_conflict/);
-});
-test('no live target or rejected / indeterminate steer never enqueues or repeats',async t=>{
+test('queue once, preserve original and never retry ambiguous submissions',async t=>{
   const db=setup(t);
-  await assert.rejects(deliver(db,rpc(()=>({data:[]})),msg),/steer_unavailable/);
-  for (const state of ['unconfirmed','rejected']) {
-    const m={...msg,id:state}, writes=[];
-    const open=rpc((k,p)=>{
-      if (['turn/steer','thread/queue/add'].includes(k)) {
-        writes.push(k);
-        throw Object.assign(Error(),{code:state==='rejected'?-32600:undefined});
-      }
-      return stub(k,p);
+  for (const state of ['queued','unconfirmed','rejected']) {
+    const m={...msg,id:state}, calls=[];
+    const open=rpc((method,p)=>{
+      calls.push([method,p]);
+      if(state==='queued') return stub(method,p);
+      throw Object.assign(Error(),{code:state==='rejected'?-32600:undefined});
     });
-    assert.equal((await deliver(db,open,m)).state,state);
-    assert.equal((await deliver(db,open,m)).state,state);
-    assert.deepEqual(writes,['turn/steer']);
+    await Promise.all([deliver(db,open,m),deliver(db,open,m)]);
+    assert.deepEqual(await deliver(db,open,m),{state});
+    assert.equal(calls.length,1);
+    assert.equal(calls[0][0],'thread/queue/add');
+    assert.equal(calls[0][1].input[0].text,original);
+    await assert.rejects(deliver(db,open,{...m,text:'changed'}),/id_conflict/);
   }
 });
-test('queue explicit only; not an answer',async t=>{
-  const db=setup(t);
-  const got=await deliver(db,rpc(stub),{...msg,mode:'queue'});
-  assert.deepEqual(got,{target:null,state:'queued'});
-});
-test('create only within configured project, one creation per ID',async t=>{
-  const db=setup(t), thread=randomUUID(), request={v:2,type:'create',id:'create1'};
-  const calls=[];
-  const open=rpc((method,p)=>{calls.push([method,p]); return {thread:{id:thread}};});
-  await assert.rejects(create(db,open,request),/creation_disabled/);
-  for(let i=0;i<2;i++) assert.equal(await create(db,open,request,db.dir),thread);
-  assert.deepEqual(calls,[['thread/start',{cwd:db.dir,ephemeral:false,sandbox:'read-only'}]]);
-  assert(db.rooms().includes(thread));
+test('create persists, releases, verifies independently, grants only once',async t=>{
+  const db=setup(t),calls=[];
+  const request={v:2,type:'create',id:'one'};
+  const id=randomUUID();
+  const open=async()=>({close(){calls.push('close');},call(method,p){
+    calls.push(method);
+    if(method==='thread/start') return {thread:{id}};
+    if(method==='thread/name/set') return {};
+    return {status:'unsubscribed'};
+  }});
+  const read=rpc(method=>{
+    calls.push(method);
+    return method==='thread/read'?{thread:{id}}:{data:[]};
+  });
+  const run=(m=request,reader=read)=>create(db,open,reader,m,db.dir);
+  await assert.rejects(create(db,open,read,request),/creation_disabled/);
+  assert.equal(await run(),id);
+  assert.equal(await run(),id);
+  assert.deepEqual(calls,['thread/start','thread/name/set','thread/unsubscribe','close',
+    'thread/read','thread/turns/list','thread/queue/list']);
+  db.allow(id,false);
+  await assert.rejects(run(),/not_shared/);
+  const bad={...request,id:'two'};
+  await assert.rejects(run(bad,rpc(()=>({thread:{id:b}}))),/create_unconfirmed/);
+  await assert.rejects(run(bad),/create_unconfirmed/);
+  assert.ok(!db.rooms().includes(id));
+  assert.equal(calls.filter(k=>k==='thread/start').length,2);
 });
 test('visible exact addressed question only; receipt, wake and answer independent',async t=>{
   const db=setup(t);
@@ -124,11 +126,22 @@ test('visible exact addressed question only; receipt, wake and answer independen
   assert.equal(db.status(q).response,null);
   assert.equal(await publish(db,open,a,'question','在吗？'),q);
   await assert.rejects(deliver(db,rpc(stub),{...reply,thread:b}),/unknown_question/);
-  const changed=rpc((k,p)=>k==='thread/turns/list'?{data:[{id:'changed',status:'inProgress'}]}:stub(k,p));
-  await assert.rejects(deliver(db,changed,reply),/turn_changed/);
   await deliver(db,rpc(stub),reply);
-  assert.equal(db.status(q).response,'steered');
+  assert.equal(db.status(q).response,'queued');
   await assert.rejects(deliver(db,rpc(stub),{...reply,id:'another'}),/already_replied/);
+});
+test('projected Desktop turn: verify completed commentary before publication',async t=>{
+  const db=setup(t);
+  const item={type:'agentMessage',phase:'commentary',id:'q',text:'【Codex → Muse · 提问】ping',completedAtMs:123};
+  const current={id:turn,status:'interrupted',completedAt:null,itemsView:'full',items:[item]};
+  const open=rpc(k=>k==='thread/turns/list'?{data:[current]}:stub(k));
+  const send=()=>publish(db,open,a,'question','ping');
+  for (const change of [{completedAt:124},{itemsView:'summary'},{items:[{...item,completedAtMs:null}]},
+    {items:[item,{type:'userMessage'}]},{items:[item,{type:'agentMessage',phase:'final_answer'}]}]) {
+    const bad=rpc(()=>({data:[{...current,...change}]}));
+    await assert.rejects(publish(db,bad,a,'question','ping'),/source_required/);
+  }
+  assert.equal(await send(),await send());
 });
 test('revocation cancels backlog even after re-grant',async t=>{
   const db=setup(t);
@@ -139,6 +152,7 @@ test('revocation cancels backlog even after re-grant',async t=>{
   assert.equal(db.status(event).cancelled,1);
   assert.deepEqual(db.heads(),[]);
 });
+
 test('event replay after disconnect; other rooms do not wait for ACK', {timeout:5000}, async t=>{
   const db=setup(t);
   const one=pipe(db);
@@ -181,7 +195,7 @@ function terminal(clientId) {
 test('mixed turns, failed and interrupted turns never disclose text; no completion without proof',t=>{
   for (const status of ['completed','failed','interrupted']) {
     const db=setup(t), client=randomUUID();
-    db.reserve(msg,turn,client,original);
+    db.reserve(msg,client,original);
     observe(db,a,terminal('unknown'));
     observe(db,a,{...terminal(client),completedAt:null,status:'interrupted'});
     assert.deepEqual(db.heads(),[]);
@@ -194,7 +208,7 @@ test('mixed turns, failed and interrupted turns never disclose text; no completi
 test('file notification drives RPC, no idle refresh, answer is verified once', {timeout:5000},async t=>{
   const db=setup(t), client=randomUUID(), path=join(db.dir,'native');
   writeFileSync(path,'');
-  db.reserve(msg,turn,client,original);
+  db.reserve(msg,client,original);
   let reads=0, changed=false, started, done;
   const first=new Promise(r=>started=r), last=new Promise(r=>done=r);
   const sub=follow(db,rpc(k=>{
@@ -241,7 +255,7 @@ test('cloud receipt alone cannot acknowledge a failed wake', {timeout:5000},asyn
   assert.equal(ledger.done(event),false);
   assert(!output.read().toString().includes('"ack"'));
 });
-test('duplex: immediate Muse answer follows wake, with native turn correlation', {timeout:5000},async t=>{
+test('duplex: immediate Muse answer follows wake, with question correlation', {timeout:5000},async t=>{
   const db=setup(t), ledger=new Wakes(dir(t,()=>ledger.close()));
   const up=new PassThrough(),down=new PassThrough();
   const question=db.publish(a,'question',turn,'source','在吗？');
@@ -258,8 +272,7 @@ test('duplex: immediate Muse answer follows wake, with native turn correlation',
   });
   try {
     const r=await result;
-    assert.equal(r.target,turn);
-    assert.equal(r.state,'steered');
-    assert.deepEqual({...db.status(question)},{received:1,awakened:1,cancelled:0,response:'steered'});
+    assert.equal(r.state,'queued');
+    assert.deepEqual({...db.status(question)},{received:1,awakened:1,cancelled:0,response:'queued'});
   } finally {up.end();await host;down.end();await cloud;}
 });

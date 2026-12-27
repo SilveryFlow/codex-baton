@@ -81,7 +81,7 @@ export class Store {
   guard(thread) {
     check(this.#db.prepare('SELECT enabled FROM rooms WHERE thread=?').get(thread)?.enabled === 1,'not_shared');
   }
-  publish(thread,kind,turn,source,text) {
+  publish(thread,kind,turn,source,text,clients=[]) {
     check(['question','message','answer','failed','interrupted','completed'].includes(kind) && turn && source && body(text));
     return this.tx(() => {
       this.guard(thread);
@@ -91,6 +91,12 @@ export class Store {
       const event = randomUUID();
       db.prepare('INSERT INTO outbox(event,thread,kind,turn,source,digest,text) VALUES(?,?,?,?,?,?,?)')
         .run(event,thread,kind,turn,source,hash(text),text);
+      // One commit: a completed input and its notification cannot diverge.
+      if (clients.length) {
+        const finish=db.prepare('UPDATE inbox SET watching=0,state=?,target=? WHERE thread=? AND client=? AND watching=1');
+        for (const client of clients)
+          check(finish.run(kind==='answer'?'completed':kind,turn,thread,client).changes===1,'input_changed');
+      }
       return event;
     });
   }
@@ -110,41 +116,34 @@ export class Store {
   }
   receipt(m) {
     this.guard(m.thread);
-    const prior = this.#db.prepare('SELECT digest,state,target FROM inbox WHERE id=?').get(m.id);
+    const prior = this.#db.prepare('SELECT digest,state FROM inbox WHERE id=?').get(m.id);
     if (!prior) return null;
     check(prior.digest === digest(m),'id_conflict');
-    return {state:prior.state,target:prior.target};
+    return {state:prior.state};
   }
-  reserve(m,target,client,original) {
+  reserve(m,client,original) {
     return this.tx(() => {
       const prior = this.receipt(m);
       if (prior) return prior;
       if (m.type === 'reply') {
-        const q = this.#db.prepare("SELECT turn FROM outbox WHERE event=? AND thread=? AND kind='question' AND awakened=1 AND cancelled=0").get(m.question,m.thread);
+        const q = this.#db.prepare("SELECT 1 FROM outbox WHERE event=? AND thread=? AND kind='question' AND awakened=1 AND cancelled=0").get(m.question,m.thread);
         check(q,'unknown_question');
-        if (m.mode==='steer') check(target===q.turn,'turn_changed');
         check(!this.#db.prepare('SELECT 1 FROM inbox WHERE question=?').get(m.question),'already_replied');
       }
-      this.#db.prepare("INSERT INTO inbox VALUES(?,?,?,?,'unconfirmed',?,?,?,1)")
-        .run(m.id,m.thread,digest(m),m.question ?? null,target,client,hash(original));
+      this.#db.prepare("INSERT INTO inbox(id,thread,digest,question,state,client,original) VALUES(?,?,?,?,'unconfirmed',?,?)")
+        .run(m.id,m.thread,digest(m),m.question ?? null,client,hash(original));
       return null;
     });
   }
   finish(m,state) {
-    this.#db.prepare("UPDATE inbox SET state=?,watching=? WHERE id=? AND state='unconfirmed'").run(state,+(state!=='rejected'),m.id);
+    this.#db.prepare("UPDATE inbox SET state=?,watching=? WHERE id=? AND state='unconfirmed' AND watching=1").run(state,+(state!=='rejected'),m.id);
     return this.receipt(m);
   }
   pending(thread) {
-    return this.#db.prepare('SELECT id,client,target,original FROM inbox WHERE thread=? AND watching=1').all(thread);
+    return this.#db.prepare('SELECT client,original FROM inbox WHERE thread=? AND watching=1').all(thread);
   }
   following() {
     return this.#db.prepare('SELECT DISTINCT thread FROM inbox JOIN rooms USING(thread) WHERE enabled=1 AND watching=1').all().map(r=>r.thread);
-  }
-  complete(thread,clients,state) {
-    this.tx(()=>{
-      this.guard(thread);
-      for (const client of clients) this.#db.prepare('UPDATE inbox SET watching=0,state=? WHERE thread=? AND client=? AND watching=1').run(state,thread,client);
-    });
   }
   watch(onChange,onError) {
     const w = watch(this.dir,(_,file) => {
