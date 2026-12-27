@@ -19,6 +19,7 @@ test('real app-server: independent owner, queue, verified answer and release',
   const dir=mkdtempSync(join(base,'baton-native-'));
   const db=new Store(join(dir,'baton'));
   const start=Promise.withResolvers(), release=Promise.withResolvers();
+  const mixed=Promise.withResolvers(), proceed=Promise.withResolvers();
   const requests=[];
   const http=createServer(async(req,res)=>{
     if (req.method!=='POST'||!req.url.startsWith('/v1/responses')) {
@@ -28,6 +29,7 @@ test('real app-server: independent owner, queue, verified answer and release',
     for await(const chunk of req) data+=chunk;
     const n=requests.push(data);
     if (n===1) {start.resolve();await release.promise;}
+    if (n===3) {mixed.resolve();await proceed.promise;}
     const id='resp_'+n;
     const events=[
       {type:'response.created',response:{id}},
@@ -41,7 +43,7 @@ test('real app-server: independent owner, queue, verified answer and release',
   const input=new PassThrough(),output=new PassThrough(),iter=frames(output);
   let owner,host;
   t.after(async()=>{
-    release.resolve();
+    release.resolve(); proceed.resolve();
     input.end();await host;output.end();
     owner?.close(); await owner?.exited;
     http.close();http.closeAllConnections();db.close();
@@ -128,4 +130,37 @@ test('real app-server: independent owner, queue, verified answer and release',
   assert.equal(blank.name,'[Muse] '+create.id);
   assert.equal(requests.length,2);
   t.diagnostic('blank room persisted after creator exit; repeated ID did not create a duplicate');
+  // The actual owner can intervene in a live peer turn. No owner text or
+  // final answer from that mixed turn may be released to the peer.
+  const second={...first,id:'second',text:'mixed turn'};
+  assert.equal((await send(second)).state,'queued');
+  await until(mixed.promise,'fixture peer turn');
+  const {data:[active]}=await owner.call('thread/turns/list',{
+    threadId:thread,itemsView:'full',sortDirection:'desc',limit:1
+  });
+  assert.equal(active.status,'inProgress');
+  const privateText='owner-only marker';
+  await owner.call('turn/steer',{
+    threadId:thread,expectedTurnId:active.id,
+    input:[{type:'text',text:privateText,text_elements:[]}]
+  });
+  proceed.resolve();
+  const status=await read('mixed completion');
+  assert.equal(status.turn,active.id);
+  assert.equal(status.kind,'completed');
+  assert.equal(status.text,'completed');
+  const {data:[done]}=await owner.call('thread/turns/list',{
+    threadId:thread,itemsView:'full',sortDirection:'desc',limit:1
+  });
+  assert.equal(done.id,active.id);
+  assert.deepEqual(done.items.filter(i=>i.type==='userMessage').map(i=>i.content[0].text),
+    ['[Muse] '+second.text,privateText]);
+  await write(input,{v:2,type:'received',event:status.event});
+  assert.equal((await send({v:2,type:'ack',event:status.event})).type,'awakened');
+  assert.equal((await send(second)).state,'completed');
+  assert.ok((await send({v:2,type:'rooms',id:'check'})).threads.includes(thread));
+  db.allow(thread,false);
+  assert.equal((await send({...first,id:'denied'})).code,'not_shared');
+  assert.deepEqual((await owner.call('thread/queue/list',{threadId:thread})).data,[]);
+  t.diagnostic('owner intervened in peer turn; status only, still shared until explicit revocation');
 });
